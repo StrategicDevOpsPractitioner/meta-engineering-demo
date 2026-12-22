@@ -1,0 +1,40 @@
+{
+  // Dev container for GitHub Codespaces (and VS Code "Reopen in Container").
+  // Every tool the guide uses is installed here, with the same versions as the workflows.
+  "name": "Meta-Engineering demo harness",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/terraform:1": {
+      "version": "1.17.3",
+      "tflint": "0.60.0",
+      "terragrunt": "none"
+    },
+    "ghcr.io/devcontainers/features/go:1": {
+      "version": "latest",
+      "golangciLintVersion": "none",
+      "installGoTools": false
+    },
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12",
+      "installTools": true,
+      "toolsToInstall": "checkov"
+    },
+    "ghcr.io/devcontainers/features/aws-cli:1": {},
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "hashicorp.terraform",
+        "golang.go",
+        "github.vscode-github-actions",
+        "timonwong.shellcheck",
+        "redhat.vscode-yaml"
+      ]
+    }
+  },
+  "hostRequirements": {
+    "cpus": 2
+  }
+}

@@ -1,0 +1,378 @@
+# Book: Part I, "Example Meta-Engineering harness", Steps 3 and 4.
+# Step 3: cheap deterministic sensors, with an agent auto-fix loop.
+# Step 4: a speculative plan, inspected by the Security Agent.
+name: "2. PR Validation & Speculative Audit"
+
+on:
+  # Runs on every PR to main, so its checks can be required in a ruleset.
+  # A PR that doesn't touch terraform/ skips the jobs below, and GitHub counts
+  # a skipped job as passed. (A `paths:` filter here would leave required checks
+  # waiting forever on README-only PRs.)
+  pull_request:
+    branches: [ main ]
+
+permissions: {}
+
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: "1.17.3"
+  TFLINT_VERSION: "v0.60.0"
+  MAX_AUTO_FIX_COMMITS: 3 # Stops a doom-loop of agent fixes re-triggering this workflow
+
+jobs:
+  changes:
+    name: "Detect Terraform Changes"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      terraform: ${{ steps.diff.outputs.terraform }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check Whether terraform/ Changed
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git diff --quiet "${BASE_SHA}...${HEAD_SHA}" -- terraform/; then
+            echo "No changes under terraform/, so the validation jobs will be skipped."
+            echo "terraform=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "terraform/ changed, so the full validation runs."
+            echo "terraform=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  compute-gate:
+    name: "Gate: Linters, Static Security & Self-Correction"
+    needs: changes
+    # Skipped only when the changes job positively says terraform/ is untouched.
+    # If that job fails, its output is empty and the gate runs anyway (fail safe).
+    # If the gate fails, the two jobs after it are skipped (which GitHub counts
+    # as passed), but this check stays red, so the PR stays blocked.
+    if: ${{ !cancelled() && needs.changes.outputs.terraform != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # Fixes are pushed with BOT_PAT_TOKEN
+      pull-requests: write
+      issues: write
+      id-token: write # claude-code-action swaps this for a Claude GitHub App token
+
+    steps:
+      # Fail (rather than skip) on forks: secrets aren't available to them, and a
+      # skipped gate would count as passed.
+      - name: Refuse Pull Requests from Forks
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::error::Terraform changes from forks can't be validated here (no secrets). Push a branch to this repository instead."
+          exit 1
+
+      - name: Check Required Secrets
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BOT_PAT_TOKEN: ${{ secrets.BOT_PAT_TOKEN }}
+        run: |
+          missing=0
+          for name in ANTHROPIC_API_KEY BOT_PAT_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository secret ${name} is not set. See 'Secrets and variables' in README.md."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout PR Branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0 # Needed to count earlier auto-fix commits
+          # Pushes made with GITHUB_TOKEN don't trigger workflows, so the
+          # auto-fix commit is pushed with the bot token instead.
+          token: ${{ secrets.BOT_PAT_TOKEN }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: Initialize TFLint Rules
+        run: tflint --init --config="../.tflint.hcl"
+        working-directory: terraform/
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # Avoids GitHub API rate limits when downloading the AWS plugin
+
+      - name: Setup Python for Checkov
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Checkov
+        run: pip install checkov
+
+      # Step 1: Run deterministic tools and capture output without exiting early
+      - name: Run Computational Sensors & Capture Output
+        id: run_sensors
+        run: |
+          mkdir -p logs
+          LOG_FILE="logs/sensor_errors.log"
+          : > "$LOG_FILE"
+          status=0
+
+          echo "--- 1. TERRAFORM FMT CHECK ---" >> "$LOG_FILE"
+          terraform fmt -check -recursive -diff terraform/ >> "$LOG_FILE" 2>&1 || status=1
+
+          echo "--- 2. TERRAFORM VALIDATE ---" >> "$LOG_FILE"
+          { terraform -chdir=terraform init -backend=false -input=false -no-color > /dev/null \
+            && terraform -chdir=terraform validate -no-color; } >> "$LOG_FILE" 2>&1 || status=1
+
+          echo "--- 3. TFLINT CHECK ---" >> "$LOG_FILE"
+          (cd terraform && tflint --config="../.tflint.hcl" --no-color) >> "$LOG_FILE" 2>&1 || status=1
+
+          echo "--- 4. CHECKOV STATIC ANALYSIS ---" >> "$LOG_FILE"
+          checkov -d terraform/ --config-file .checkov.yaml >> "$LOG_FILE" 2>&1 || status=1
+
+          cat "$LOG_FILE"
+          # Use each tool's exit code rather than grepping its output.
+          if [ "$status" -ne 0 ]; then
+            echo "FAILED=true" >> "$GITHUB_OUTPUT"
+            echo "Sensor checks failed! Log generated."
+          else
+            echo "FAILED=false" >> "$GITHUB_OUTPUT"
+            echo "All deterministic sensors passed."
+          fi
+
+      - name: Check Auto-Fix Budget
+        id: budget
+        if: steps.run_sensors.outputs.FAILED == 'true'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          FIXES=$(git log --oneline "origin/${BASE_REF}..HEAD" --grep='^fix(infra): automated correction' | wc -l)
+          echo "Auto-fix commits so far: ${FIXES} (limit ${MAX_AUTO_FIX_COMMITS})"
+          if [ "$FIXES" -ge "$MAX_AUTO_FIX_COMMITS" ]; then
+            echo "EXHAUSTED=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "EXHAUSTED=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Step 2: Auto-Fix Loop - Executed strictly when sensors report failure
+      - name: Terraform Agent Auto-Fix
+        if: steps.run_sensors.outputs.FAILED == 'true' && steps.budget.outputs.EXHAUSTED == 'false'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You are the Terraform Coder Agent. The Terraform code you generated failed static linting or security checks.
+
+            Read the error log generated by `terraform fmt`, `terraform validate`, `tflint`, and `checkov`
+            in the file `logs/sensor_errors.log`.
+
+            Instructions:
+            1. Analyze the specific file paths and line numbers cited in the log.
+            2. Review `.github/agent-rules/aws-networking.md` to ensure your corrections remain aligned with architecture rules.
+            3. Modify the files in `terraform/` to resolve all formatting, syntax, and checkov compliance violations.
+               Only change files under `terraform/`. Do not commit; the workflow commits for you.
+          claude_args: |
+            --model ${{ vars.CLAUDE_MODEL || 'claude-sonnet-5-5' }}
+            --mcp-config .github/mcp/terraform-mcp.json
+            --max-turns 20
+            --permission-mode acceptEdits
+            --allowedTools "Read,Edit,Write,Glob,Grep,mcp__terraform,Bash(terraform fmt:*)"
+        env:
+          AWS_ACCESS_KEY_ID: ""
+          AWS_SECRET_ACCESS_KEY: ""
+
+      # Step 3: Commit and Push Auto-Fixes to the PR branch
+      - name: Commit & Push Corrected Code
+        if: steps.run_sensors.outputs.FAILED == 'true' && steps.budget.outputs.EXHAUSTED == 'false'
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          git config --global user.name "Terraform Agent (Auto-Fix)"
+          git config --global user.email "terraform-agent@users.noreply.github.com"
+
+          # The provider lock file is committed and reviewed by humans, so the agent's
+          # fix must never change it (terraform init in the sensor step can touch it).
+          git checkout -- terraform/.terraform.lock.hcl 2>/dev/null || true
+          if [ -n "$(git status --porcelain terraform/)" ]; then
+            git add terraform/
+            git commit -m "fix(infra): automated correction for static linter/checkov failures"
+            # The checkout used BOT_PAT_TOKEN, so this push triggers a fresh run of this workflow
+            git push origin "HEAD:${HEAD_REF}"
+            echo "Fixes committed. Halting this execution pass so re-triggered workflow can validate."
+            exit 1 # Fail job intentionally to force re-evaluation on the newly pushed commit
+          else
+            echo "Agent was unable to produce auto-fixes."
+            exit 1 # Hard fail if agent couldn't solve the issue
+          fi
+
+      # Step 4: Final hard-stop check if no auto-fix occurred but checks failed
+      - name: Final Gate Status Verification
+        if: steps.run_sensors.outputs.FAILED == 'true'
+        run: |
+          echo "Deterministic sensors failed (auto-fix budget exhausted: ${{ steps.budget.outputs.EXHAUSTED }})."
+          exit 1
+
+  generate-plan:
+    name: "Harness: Generate Speculative Plan"
+    needs: compute-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # For AWS OIDC
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      - name: Check Required Variables
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_READONLY_ROLE_ARN: ${{ vars.AWS_READONLY_ROLE_ARN }}
+        run: |
+          missing=0
+          for name in TF_STATE_BUCKET AWS_READONLY_ROLE_ARN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable ${name} is not set. See 'Secrets and variables' in README.md."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      # Planning needs to read the existing state and refresh it from AWS,
+      # so it uses the same read-only role as the Security Agent.
+      - name: Assume AWS Read-Only Role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_READONLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # The wrapper adds lines to stdout, which breaks `terraform show -json`
+
+      - name: Generate Speculative Plan Artifact
+        run: |
+          cd terraform/
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=network/prod.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+          # -lock=false: the read-only role cannot write the state lock file
+          terraform plan -input=false -lock=false \
+            -var-file="environments/prod.tfvars" \
+            -var="aws_region=${AWS_REGION}" \
+            -var="repository=${GITHUB_REPOSITORY}" \
+            -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+      - name: Upload Plan Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: terraform-plan-json
+          path: terraform/tfplan.json
+          retention-days: 7
+
+  security-agent:
+    name: "Agent: Security Inspector (Speculative)"
+    needs: generate-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write # For AWS OIDC and the Claude GitHub App token
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+    steps:
+      - name: Checkout Code # The agent needs the rules and MCP config from the repo
+        uses: actions/checkout@v7
+
+      - name: Download Speculative Plan
+        uses: actions/download-artifact@v8
+        with:
+          name: terraform-plan-json
+          path: terraform/
+
+      - name: Assume AWS Read-Only Role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_READONLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup uv # Runs the AWS API MCP server
+        uses: astral-sh/setup-uv@v7
+
+      - name: Run Security Agent via Claude Code
+        id: sec_agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You are the Security Agent.
+            1. Read both rule files before you judge anything: `.github/agent-rules/security-policy.md`
+               and `.github/agent-rules/aws-networking.md` (SEC-10 and the NET rules live there).
+               Then evaluate `terraform/tfplan.json` against every rule in both files. Don't mark
+               a rule as "not checked": if the plan doesn't touch it, say it doesn't apply.
+            2. Use read-only AWS tools (via `.github/mcp/aws-read-only-mcp.json`) to verify existing cloud state.
+            3. Return your findings as structured output. Set "status" to "FAIL" only for CRITICAL
+               violations, and cite specific Rule IDs for any violations in "report" (Markdown).
+          claude_args: |
+            --model ${{ vars.CLAUDE_MODEL || 'claude-sonnet-5-5' }}
+            --mcp-config .github/mcp/aws-read-only-mcp.json
+            --max-turns 20
+            --permission-mode default
+            --allowedTools "Read,Glob,Grep,mcp__aws-read-only"
+            --json-schema '{"type":"object","properties":{"status":{"type":"string","enum":["PASS","FAIL"]},"report":{"type":"string"}},"required":["status","report"]}'
+
+      - name: Comment on PR
+        uses: actions/github-script@v9
+        env:
+          AGENT_OUTPUT: ${{ steps.sec_agent.outputs.structured_output }}
+        with:
+          script: |
+            const out = JSON.parse(process.env.AGENT_OUTPUT || '{}');
+            const body = '### Pre-Deploy Security Inspection Report\n\n'
+              + `**Status:** ${out.status || 'UNKNOWN'}\n\n`
+              + (out.report || '_The Security Agent returned no report._');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
+
+      # HARD GATE: Fail the step if the agent flagged critical violations
+      - name: Enforce Security Policy Gate
+        env:
+          AGENT_STATUS: ${{ fromJSON(steps.sec_agent.outputs.structured_output || '{}').status }}
+        run: |
+          if [ "$AGENT_STATUS" = "FAIL" ]; then
+            echo "CRITICAL security violations detected in tfplan.json!"
+            exit 1
+          elif [ "$AGENT_STATUS" != "PASS" ]; then
+            echo "The Security Agent returned no verdict, so the gate fails safe."
+            exit 1
+          fi
+          echo "Security Agent verdict: PASS"

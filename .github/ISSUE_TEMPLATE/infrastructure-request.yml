@@ -1,0 +1,43 @@
+name: Infrastructure request
+description: Ask the Terraform Coder Agent for a networking change. A maintainer adds the terraform-build label to start it.
+title: "infra: "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the networking change you need in plain English. When a maintainer
+        adds the `terraform-build` label, the Terraform Coder Agent writes the
+        Terraform and opens a pull request for review.
+  - type: textarea
+    id: intent
+    attributes:
+      label: What do you need?
+      description: For example, "New private subnets are required in order to host a Redis cache."
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: Why?
+      description: The business or technical reason. It helps the agent and the reviewer.
+    validations:
+      required: false
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Which tier does this affect?
+      options:
+        - Web (public subnets)
+        - Database (private subnets)
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: CIDR ranges, ports, availability zones or anything else the agent must respect.
+    validations:
+      required: false

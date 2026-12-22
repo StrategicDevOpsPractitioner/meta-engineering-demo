@@ -1,0 +1,9 @@
+# COMPUTATIONAL SENSOR: Checkov static security analysis.
+# Skips are kept to a minimum and explained inline in the Terraform with
+# `# checkov:skip=<ID>:<reason>` so the reason lives next to the code.
+framework:
+  - terraform
+compact: true
+quiet: true
+download-external-modules: false
+skip-download: true

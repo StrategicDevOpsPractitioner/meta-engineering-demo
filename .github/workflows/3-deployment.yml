@@ -1,0 +1,270 @@
+# Book: Part I, "Example Meta-Engineering harness", Step 6 onwards.
+# Deploys to staging, runs Terratest smoke tests, uses Jev to decide whether a
+# failure can self-heal, then deploys to production after a human approves.
+name: "3. Deployment Pipeline"
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'terraform/**'
+      - 'tests/**'
+      - '.github/workflows/3-deployment.yml'
+  workflow_dispatch: # Lets you run a deployment by hand
+    inputs:
+      simulate_smoke_failure:
+        description: >-
+          Rehearse a smoke-test failure in staging. expired-token: the first test run
+          uses a deliberately broken AWS session token, so Jev should classify it as
+          EXPIRED_TEST_TOKEN and the harness should refresh and retry. policy-violation:
+          a deliberately failing test, which should escalate and stop at the Smoke Test Gate.
+          Nothing in AWS is weakened either way.
+        type: choice
+        default: none
+        options:
+          - none
+          - expired-token
+          - policy-violation
+
+permissions: {}
+
+# Never run two deployments at once against the same state.
+concurrency:
+  group: deployment
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.17.3"
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+  deploy-staging:
+    name: "Harness: Deploy to Staging & Run Smoke Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check Required Variables
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_STAGING_DEPLOYER_ROLE_ARN: ${{ vars.AWS_STAGING_DEPLOYER_ROLE_ARN }}
+        run: |
+          missing=0
+          for name in TF_STATE_BUCKET AWS_STAGING_DEPLOYER_ROLE_ARN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable ${name} is not set. See 'Secrets and variables' in README.md."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout Merged Code
+        uses: actions/checkout@v7
+
+      - name: Assume AWS Staging Deployer Role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_STAGING_DEPLOYER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # Terratest reads `terraform output`, which the wrapper would garble
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/Go/go.mod
+          cache-dependency-path: tests/Go/go.sum
+
+      - name: Apply to Staging
+        run: |
+          cd terraform/
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=network/staging.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+          terraform apply -input=false -auto-approve \
+            -var-file="environments/staging.tfvars" \
+            -var="aws_region=${AWS_REGION}" \
+            -var="repository=${GITHUB_REPOSITORY}"
+
+      - name: Run Empirical Smoke Tests (Terratest)
+        id: smoke_tests
+        continue-on-error: true
+        env:
+          SIMULATE: ${{ inputs.simulate_smoke_failure || 'none' }}
+        run: |
+          case "$SIMULATE" in
+            expired-token)
+              # Rehearsal only: break the session token for this step's first test run.
+              # The refreshed credentials in "Auto-Refresh Token & Retry" are unaffected.
+              echo "::warning::Rehearsal: running the first smoke test with a deliberately invalid AWS session token."
+              # (Replace it outright: AWS turned out to accept a real token with junk appended.)
+              export AWS_SESSION_TOKEN="deliberately-invalid-rehearsal-token"
+              ;;
+            policy-violation)
+              echo "::warning::Rehearsal: enabling a deliberately failing policy-violation test."
+              export SMOKE_SIMULATE_POLICY_VIOLATION=1
+              ;;
+          esac
+          if ! (cd tests/Go && go test -v -timeout 15m network_reachability_test.go) > test_output.log 2>&1; then
+            cat test_output.log
+            jq -Rs '{smoke_test_failure_tail: .}' < <(tail -n 30 test_output.log) > smoke_failure_state.json
+            echo "FAILED=true" >> "$GITHUB_OUTPUT"
+          else
+            cat test_output.log
+            echo "FAILED=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Use Jev to classify the failure if the smoke test failed
+      - name: Classify Failure Cause via Jev action
+        if: steps.smoke_tests.outputs.FAILED == 'true'
+        id: failure_classifier
+        continue-on-error: true # If Jev is unavailable, fall through to escalation
+        uses: cachix/jev-action@v1
+        with:
+          api-key: ${{ secrets.JEV_API_KEY }}
+          state-file: smoke_failure_state.json
+          questions: |
+            {
+              "root_cause": {
+                "type": "choice",
+                "instructions": "Classify why the Terratest smoke test step failed.",
+                "criteria": {
+                  "EXPIRED_TEST_TOKEN": "Credentials or a session token expired or became invalid (ExpiredToken, RequestExpired, token has expired, InvalidClientTokenId, the security token included in the request is invalid)",
+                  "FLAKY_NETWORK_TIMEOUT": "A transient network or API timeout, throttling or connection reset",
+                  "CRITICAL_POLICY_VIOLATION": "A test assertion failed because the network does not meet the reachability or isolation rules",
+                  "UNKNOWN_UNEXPECTED_ERROR": "Anything else, including compile errors and missing outputs"
+                }
+              }
+            }
+
+      # Show Jev's verdict on the run's summary page, whether the harness retries or escalates.
+      # Display only: it can never change the job's outcome.
+      - name: Show Jev's Verdict in the Run Summary
+        if: steps.smoke_tests.outputs.FAILED == 'true'
+        continue-on-error: true
+        env:
+          JEV_RESPONSE: ${{ steps.failure_classifier.outputs.response }}
+          RETRY_THRESHOLD: "0.85" # Keep in step with the "Auto-Refresh Token & Retry" condition below
+        run: |
+          {
+            echo "## Jev's verdict on the smoke-test failure"
+            echo
+            if ! CHOICE=$(jq -er '.answers.root_cause.choice' <<< "${JEV_RESPONSE:-}" 2>/dev/null); then
+              echo "Jev didn't return a verdict (it may be unavailable, or \`JEV_API_KEY\` may be missing), so the harness will escalate to a human."
+              exit 0
+            fi
+            P_TOKEN=$(jq -r '.answers.root_cause.probabilities.EXPIRED_TEST_TOKEN // 0' <<< "$JEV_RESPONSE")
+            echo "| Cause | Probability |"
+            echo "|---|---|"
+            jq -r --arg c "$CHOICE" '.answers.root_cause.probabilities | to_entries | sort_by(-.value)[]
+              | "| \(if .key == $c then "**\(.key)** (Jev'"'"'s choice)" else .key end) | \(.value) |"' <<< "$JEV_RESPONSE"
+            echo
+            if [ "$CHOICE" = "EXPIRED_TEST_TOKEN" ] && awk -v p="$P_TOKEN" -v t="$RETRY_THRESHOLD" 'BEGIN { exit !(p >= t) }'; then
+              echo "**Decision:** EXPIRED_TEST_TOKEN at ${P_TOKEN} meets the ${RETRY_THRESHOLD} bar, so the harness refreshes the credentials and retries."
+            else
+              echo "**Decision:** the harness only retries when Jev chooses EXPIRED_TEST_TOKEN with a probability of at least ${RETRY_THRESHOLD}. That isn't the case here, so it escalates to a human."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Self-Healing Handling (Without Human Intervention)
+      - name: Auto-Refresh Token & Retry
+        id: retry_smoke_tests
+        if: >-
+          steps.smoke_tests.outputs.FAILED == 'true' &&
+          fromJSON(steps.failure_classifier.outputs.response || '{}').answers.root_cause.choice == 'EXPIRED_TEST_TOKEN' &&
+          fromJSON(steps.failure_classifier.outputs.response || '{}').answers.root_cause.probabilities['EXPIRED_TEST_TOKEN'] >= 0.85
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_STAGING_DEPLOYER_ROLE_ARN }}
+          VAULT_ADDR: ${{ vars.VAULT_ADDR }}
+          VAULT_ROLE: ${{ vars.VAULT_ROLE }}
+        run: |
+          echo "Jev classified failure as EXPIRED_TEST_TOKEN with high confidence. Self-healing..."
+          # Sourced, so the refreshed credentials reach the retried tests below
+          source "$GITHUB_WORKSPACE/scripts/idp-refresh-vault-token.sh"
+          (cd "$GITHUB_WORKSPACE/tests/Go" && go test -v -timeout 15m network_reachability_test.go)
+
+      # Escalate whenever we did not take (or did not succeed at) the automated self-heal path
+      - name: Escalate Failure to Platform Engineers
+        if: >-
+          always() &&
+          steps.smoke_tests.outputs.FAILED == 'true' &&
+          steps.retry_smoke_tests.outcome != 'success'
+        env:
+          ONCALL_WEBHOOK_URL: ${{ secrets.ONCALL_WEBHOOK_URL }}
+          JEV_RESPONSE: ${{ steps.failure_classifier.outputs.response }}
+        run: |
+          echo "Failure requires human attention (non-token issue, low confidence, or retry failed). Escalating..."
+          "$GITHUB_WORKSPACE/scripts/notify-oncall-platform-team.sh" "Staging smoke tests failed"
+
+      # HARD GATE: fails the job with or without Jev (for example, with no JEV_API_KEY)
+      - name: Smoke Test Gate
+        if: >-
+          always() &&
+          steps.smoke_tests.outputs.FAILED == 'true' &&
+          steps.retry_smoke_tests.outcome != 'success'
+        run: |
+          echo "Staging smoke tests failed and were not self-healed."
+          exit 1
+
+  deploy-production:
+    name: "Harness: Deploy to Production (human approval)"
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Add required reviewers to this environment in Settings > Environments,
+    # so a human reads the staging smoke-test log before this job starts.
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check Required Variables
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_PROD_DEPLOYER_ROLE_ARN: ${{ vars.AWS_PROD_DEPLOYER_ROLE_ARN }}
+        run: |
+          missing=0
+          for name in TF_STATE_BUCKET AWS_PROD_DEPLOYER_ROLE_ARN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable ${name} is not set. See 'Secrets and variables' in README.md."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout Merged Code
+        uses: actions/checkout@v7
+
+      - name: Assume AWS Production Deployer Role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_PROD_DEPLOYER_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Apply to Production
+        run: |
+          cd terraform/
+          terraform init -input=false \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=network/prod.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+          terraform apply -input=false -auto-approve \
+            -var-file="environments/prod.tfvars" \
+            -var="aws_region=${AWS_REGION}" \
+            -var="repository=${GITHUB_REPOSITORY}"

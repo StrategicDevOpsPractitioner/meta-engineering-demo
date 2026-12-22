@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "aws-read-only": {
+      "command": "uvx",
+      "args": [
+        "awslabs.aws-api-mcp-server@1.6.2"
+      ],
+      "env": {
+        "READ_OPERATIONS_ONLY": "true",
+        "AWS_API_MCP_ALLOW_UNRESTRICTED_LOCAL_FILE_ACCESS": "no-access"
+      }
+    }
+  }
+}
